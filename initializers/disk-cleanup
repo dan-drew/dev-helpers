@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+ROOTS = (Path.home(), Path('/tmp'))
+STATE = Path.home() / '.local/state/disk-cleanup'
+DAY = 86400
+
+
+def mounts():
+    with open('/proc/self/mountinfo') as stream:
+        return {Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
+                for line in stream}
+
+
+def format_size(size):
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'):
+        if round(size, 2) < 1000:
+            return f'{size:.2f}'.rstrip('0').rstrip('.') + unit
+        size /= 1000
+
+
+def folder_size(path, boundaries):
+    total = 0
+    pending = [path]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                if child in boundaries or child in ROOTS or child == STATE:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(child)
+                elif stat.S_ISREG(info.st_mode):
+                    total += info.st_size
+    return total
+
+
+def reason(info, path, now, boundaries):
+    age = now - info.st_mtime
+    if (stat.S_ISREG(info.st_mode) and 'tmp' in path.parent.parts
+            and info.st_size > 50_000_000 and age > DAY):
+        return f'{format_size(info.st_size)}, modified over 24 hours ago'
+    if stat.S_ISDIR(info.st_mode) and path.parent.name == 'tmp' and age > 3 * DAY:
+        size = folder_size(path, boundaries)
+        if size > 20_000_000:
+            return f'{format_size(size)}, tmp folder modified over 72 hours ago'
+
+
+def scan(decisions):
+    now = time.time()
+    boundaries = mounts()
+    for root in ROOTS:
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        path = Path(entry.path)
+                        if path in boundaries or path in ROOTS or path == STATE:
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        folder = stat.S_ISDIR(info.st_mode)
+                        if folder:
+                            pending.append(path)
+                        key = ('directory:' if folder else 'file:') + str(path)
+                        try:
+                            why = reason(info, path, now, boundaries)
+                        except OSError:
+                            continue
+                        if why and decisions.get(key, 0) is not None and decisions.get(key, 0) <= now:
+                            yield path, info, directory.lstat(), key, why
+            except OSError:
+                continue
+
+
+def delete(path, info, parent_info, target):
+    boundaries = mounts()
+    if target in ROOTS or target in STATE.parents or target == STATE:
+        raise ValueError('Protected directory')
+    for ancestor in (path, *path.parents):
+        if ancestor in ROOTS:
+            break
+        if ancestor.is_symlink() or ancestor in boundaries:
+            raise ValueError('Link or mount encountered')
+    if any(target in mount.parents for mount in boundaries):
+        raise ValueError('Directory contains a mount')
+    parent = path.parent.lstat()
+    current = path.lstat()
+    if (not os.path.samestat(parent, parent_info) or parent.st_mtime_ns != parent_info.st_mtime_ns
+            or not os.path.samestat(current, info) or current.st_ctime_ns != info.st_ctime_ns):
+        raise ValueError('Item changed during review')
+    if not reason(info, path, time.time(), boundaries):
+        raise ValueError('Item no longer qualifies')
+    if target == path and stat.S_ISREG(info.st_mode):
+        path.unlink()
+    else:
+        shutil.rmtree(target)
+
+
+def read_key(prompt):
+    print(prompt, end='', flush=True)
+    if sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        settings = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd, termios.TCSANOW)
+            key = sys.stdin.read(1)
+        finally:
+            termios.tcsetattr(fd, termios.TCSANOW, settings)
+    else:
+        key = sys.stdin.read(1)
+    if not key or key == '\x04':
+        raise SystemExit
+    print(key if key.isprintable() else '')
+    return key.lower()
+
+
+def review(decisions, state):
+    for path, info, parent_info, key, why in scan(decisions):
+        print(f'\n{str(path)!r} — {why}')
+        label = 'Delete folder and all contents' if stat.S_ISDIR(info.st_mode) else 'Delete now'
+        choice = read_key(f"1) {label}  2) Ask again in a week  3) Don’t ask again > ")
+        if choice in ('2', '3'):
+            decisions[key] = time.time() + 7 * DAY if choice == '2' else None
+            temp = state.with_suffix('.tmp')
+            temp.write_text(json.dumps(decisions))
+            temp.replace(state)
+        elif choice == '1':
+            target = path
+            if stat.S_ISREG(info.st_mode):
+                action = read_key(f'1) File  2) Delete parent {str(path.parent)!r} and all contents > ')
+                if action == '2':
+                    target = path.parent
+                elif action != '1':
+                    continue
+            try:
+                delete(path, info, parent_info, target)
+            except (ValueError, OSError) as error:
+                print(f'Deletion failed: {error}', file=sys.stderr)
+
+
+def main():
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / 'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if '--review' in sys.argv else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        state = STATE / 'decisions.json'
+        decisions = json.loads(state.read_text()) if state.exists() else {}
+        if '--check' in sys.argv:
+            if next(scan(decisions), None):
+                terminal = shutil.which('wt.exe') or os.environ['WT_EXE']
+                subprocess.run([terminal, '-w', '0', 'new-tab', 'wsl.exe', '-d',
+                                os.environ['WSL_DISTRO_NAME'], '-u', pwd.getpwuid(os.getuid()).pw_name,
+                                '--exec', str(Path(__file__).resolve()), '--review'], check=True)
+        else:
+            review(decisions, state)
+
+
+if __name__ == '__main__':
+    main()
